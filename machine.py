@@ -22,6 +22,17 @@ def _total(mid):
                                                           db.C_CONF, db.C_REL, db.C_ACC]))
 
 
+def _overdue_band(invoice_date):
+    import datetime
+    try:
+        d = datetime.date.fromisoformat((invoice_date or "").strip())
+        days = (datetime.date.today() - d).days
+        return "180d+" if days >= 180 else "90d+" if days >= 90 else \
+               "30d+" if days >= 30 else f"{max(days,0)}d"
+    except ValueError:
+        return ""
+
+
 def _tile_effect(matter, pips):
     view = fx.tile_view(matter, pips)
     text, blocks = fx.render_tile(view)
@@ -56,7 +67,9 @@ def _open_matter(ev):
     amt = ev["amount_int"]
     band = ("< ₹50k" if amt < 50_000 else "₹50k–2L" if amt < 200_000 else "₹2L+")
     mid = db.matter_create(key, ev.get("consent_line") or "unpaid invoice, still chasing",
-                           amount_band=band, discord_channel_id=DISCORD_CHANNEL)
+                           sector=ev.get("sector", ""), amount_band=band,
+                           overdue_band=_overdue_band(ev.get("invoice_date", "")),
+                           discord_channel_id=DISCORD_CHANNEL)
     m = db.matter_update(mid, 0, db.M_FILLING)
     cid = db.claim_create(ev["sender_address"], ev["client_name_raw"], key,
                           amt, ev.get("invoice_date", ""), ev.get("evidence", False),

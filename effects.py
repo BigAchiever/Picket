@@ -80,14 +80,15 @@ def _pips(filled, threshold):
 
 
 def render_tile(v: MatterPublic) -> tuple[str, list]:
+    meta = " · ".join(x for x in (v.sector, v.amount_band,
+                                   f"{v.overdue_band} overdue" if v.overdue_band else "") if x)
     text = (f"PICKET · matter #{v.matter_no}\n"
             f"“{v.consent_line}”\n"
-            f"{v.sector} · {v.amount_band} · {v.overdue_band} overdue\n"
+            f"{meta}\n"
             f"pips: {_pips(v.pips_filled, v.threshold)}"
             + ("  — THRESHOLD REACHED" if v.pips_filled >= v.threshold else ""))
     blocks = [{"type": "card", "title": f"PICKET · matter #{v.matter_no}",
-               "body": f"“{v.consent_line}”\n{v.sector} · {v.amount_band} · "
-                       f"{v.overdue_band} overdue\npips: {_pips(v.pips_filled, v.threshold)}",
+               "body": f"“{v.consent_line}”\n{meta}\npips: {_pips(v.pips_filled, v.threshold)}",
                "buttons": [{"label": "JOIN", "value": f"join:{v.matter_no}"}]}]
     return text, blocks
 
