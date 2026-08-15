@@ -13,6 +13,7 @@ CLIENT_LINE = re.compile(r"^\s*client\s*[:\-]\s*(.+)$", re.I | re.M)
 AMOUNT_LINE = re.compile(r"^\s*amount\s*[:\-]\s*[₹rs.\s]*([\d,]+)", re.I | re.M)
 INVOICE_LINE = re.compile(r"^\s*invoice(?:\s*date)?\s*[:\-]\s*(.+)$", re.I | re.M)
 CONSENT_LINE = re.compile(r"^\s*line\s*[:\-]\s*(.+)$", re.I | re.M)
+INVOICE_URL = re.compile(r"^\s*invoice[-_\s]?url\s*[:\-]\s*(https?://\S+)", re.I | re.M)
 
 
 def _amount(text):
@@ -47,7 +48,8 @@ def normalize(ev: dict) -> dict | None:
         media = msg.get("media") or []
         base = {"sender_address": sender, "conversation_id": conv,
                 "text": text, "subject": subject,
-                "evidence": bool(media), "seq": seq, "event_id": eid}
+                "evidence": bool(media) or bool(INVOICE_URL.search(text)),
+                "seq": seq, "event_id": eid}
 
         if channel == "discord":
             return {"kind": "public_message", **base}

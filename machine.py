@@ -4,9 +4,11 @@ Pure with respect to the network: reads/writes SQLite, returns Effect objects.
 gateway.py executes them. Every transition is CAS-guarded; every step lands in
 the hash-chained ledger with the triggering Caspian seq/event_id.
 """
+import os
 import db, matcher, effects as fx
 
 INTAKE_ADDRESS = "picket@agents.trycaspianai.com"
+DISCORD_CHANNEL = os.environ.get("PICKET_DISCORD_CHANNEL", "890316700136914976")
 
 
 def _pips(mid):
@@ -54,7 +56,7 @@ def _open_matter(ev):
     amt = ev["amount_int"]
     band = ("< ₹50k" if amt < 50_000 else "₹50k–2L" if amt < 200_000 else "₹2L+")
     mid = db.matter_create(key, ev.get("consent_line") or "unpaid invoice, still chasing",
-                           amount_band=band)
+                           amount_band=band, discord_channel_id=DISCORD_CHANNEL)
     m = db.matter_update(mid, 0, db.M_FILLING)
     cid = db.claim_create(ev["sender_address"], ev["client_name_raw"], key,
                           amt, ev.get("invoice_date", ""), ev.get("evidence", False),
