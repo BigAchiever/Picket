@@ -13,6 +13,7 @@ CLIENT_LINE = re.compile(r"^\s*client\s*[:\-]\s*(.+)$", re.I | re.M)
 AMOUNT_LINE = re.compile(r"^\s*amount\s*[:\-]\s*[₹rs.\s]*([\d,]+)", re.I | re.M)
 INVOICE_LINE = re.compile(r"^\s*invoice(?:\s*date)?\s*[:\-]\s*(.+)$", re.I | re.M)
 CONSENT_LINE = re.compile(r"^\s*line\s*[:\-]\s*(.+)$", re.I | re.M)
+CONTACT_LINE = re.compile(r"^\s*contact\s*[:\-]\s*(\S+@\S+)$", re.I | re.M)
 SECTOR_LINE = re.compile(r"^\s*sector\s*[:\-]\s*(.+)$", re.I | re.M)
 INVOICE_URL = re.compile(r"^\s*invoice[-_\s]?url\s*[:\-]\s*(https?://\S+)", re.I | re.M)
 
@@ -90,6 +91,8 @@ def normalize(ev: dict) -> dict | None:
                         "consent_line": cons.group(1).strip() if cons else "",
                         "sector": (SECTOR_LINE.search(text).group(1).strip()
                                    if SECTOR_LINE.search(text) else ""),
+                        "contact": (CONTACT_LINE.search(text).group(1).strip()
+                                    if CONTACT_LINE.search(text) else ""),
                         **base}
             if claim:
                 return {"kind": "claimant_chat", "claim_id": claim["id"], **base}

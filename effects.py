@@ -86,7 +86,8 @@ def render_tile(v: MatterPublic) -> tuple[str, list]:
             f"“{v.consent_line}”\n"
             f"{meta}\n"
             f"pips: {_pips(v.pips_filled, v.threshold)}"
-            + ("  — THRESHOLD REACHED" if v.pips_filled >= v.threshold else ""))
+            + ("  — SETTLED" if v.state.startswith("RESOLVED")
+               else "  — THRESHOLD REACHED" if v.pips_filled >= v.threshold else ""))
     blocks = [{"type": "card", "title": f"PICKET · matter #{v.matter_no}",
                "body": f"“{v.consent_line}”\n{meta}\npips: {_pips(v.pips_filled, v.threshold)}",
                "buttons": [{"label": "JOIN", "value": f"join:{v.matter_no}"}]}]
@@ -115,6 +116,27 @@ def render_confirm_request(v: ClaimantView) -> str:
             f"Combined documented claims: ₹{v.total_amount:,}. "
             f"Reply CONFIRM to authorise the demand including your ₹{v.own_amount:,}, "
             f"or OUT to withdraw. Nothing is sent until every claimant confirms.")
+
+
+def render_offer_relay(v: ClaimantView, pct: int) -> str:
+    offered = v.own_amount * pct // 100
+    what = ("your full ₹{:,}".format(v.own_amount) if pct >= 100
+            else "₹{:,} ({}% of your ₹{:,})".format(offered, pct, v.own_amount))
+    return (f"PICKET matter #{v.matter_no}: the client has made an offer. "
+            f"For your claim it means {what}. "
+            f"Reply ACCEPT or REJECT — your decision is yours alone; the other parties "
+            f"answer separately and never see yours.")
+
+
+def render_closing(matter_no: int, accepted: int, rejected: int) -> str:
+    total = accepted + rejected
+    lines = [f"Matter #{matter_no}: {accepted} of {total} parties accepted your offer; "
+             f"those claims are settled."]
+    if rejected:
+        lines.append(f"{rejected} declined and continue to expect payment in full; "
+                     f"those claims remain open, independently.")
+    lines.append("— PICKET")
+    return "\n".join(lines)
 
 
 def render_demand(v: ClientAggregate, reply_address: str) -> str:

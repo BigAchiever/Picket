@@ -125,7 +125,42 @@ check("ledger payloads sealed", "ZZSECRET" not in json.dumps(
     [r["payload_json"] for r in db.ledger_rows(1)])
       and SENTINEL_EMAIL not in json.dumps([r["payload_json"] for r in db.ledger_rows(1)]))
 
-print("== 10. tamper detection ==")
+print("== 10. demand fires (tick) ==")
+mm = db.matter_get(1)
+db.matter_update(1, mm["version"], None, client_email="accounts@zzsecretclient.example")
+effs = machine.tick()
+check("demand effect emitted", len(effs) == 1 and effs[0].kind == "email_cold")
+check("matter DEMAND_SENT", db.matter_get(1)["state"] == db.M_SENT)
+check("tick idempotent", machine.tick() == [])
+check("demand text sealed", "zzsecret" not in effs[0].text.lower()
+      and SENTINEL_EMAIL not in effs[0].text)
+check("demand carries admission seqs", "100, 110, 111, 112" in effs[0].text)
+
+print("== 11. client offer -> sealed relays ==")
+r = machine.handle(router.normalize(email_ev(
+    "accounts@zzsecretclient.example", "re:",
+    "We will settle all invoices in full this week.", 140, evidence=False)))
+relays = [e for e in r if "ACCEPT or REJECT" in e.text]
+check("4 sealed relays", len(relays) == 4)
+check("matter NEGOTIATING", db.matter_get(1)["state"] == db.M_NEG)
+r120 = [e for e in relays if "120,000" in e.text]
+check("relay shows own amount only", len(r120) == 1 and "210,000" not in r120[0].text
+      and "95,000" not in r120[0].text)
+check("client ack present", any("Relayed to all 4" in e.text for e in r))
+
+print("== 12. decisions -> resolution ==")
+for i, s in enumerate(senders[:-1]):
+    machine.handle(router.normalize(email_ev(s, "", "ACCEPT", 150 + i, evidence=False)))
+last = machine.handle(router.normalize(email_ev(senders[-1], "", "REJECT", 155, evidence=False)))
+check("matter RESOLVED_PARTIAL", db.matter_get(1)["state"] == db.M_PART)
+closing = [e for e in last if "3 of 4" in e.text]
+check("closing counts only", len(closing) == 1 and "zzsecret" not in closing[0].text.lower())
+for want in ("demand_sent", "client_reply", "offer_relayed", "claimant_decision", "resolved"):
+    check(f"ledger has {want}", want in [x["kind"] for x in db.ledger_rows(1)])
+ok, bad = db.ledger_verify(1)
+check("chain still intact", ok)
+
+print("== 13. tamper detection ==")
 with db.conn() as c:
     c.execute("UPDATE ledger SET payload_json='{\"kind\":\"forged\"}' WHERE id=3")
 ok, bad = db.ledger_verify(1)

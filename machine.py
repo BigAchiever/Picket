@@ -51,9 +51,119 @@ def handle(ev: dict) -> list:
         "join_tap": _join_tap,
         "intake": _intake,
         "claimant_word": _claimant_word,
+        "client_reply": _client_reply,
         "public_message": _public_message,
     }.get(k)
     return fn(ev) if fn else []
+
+
+def _oldest_days(claims):
+    import datetime
+    days = []
+    for c in claims:
+        try:
+            d = datetime.date.fromisoformat((c["invoice_date"] or "").strip())
+            days.append((datetime.date.today() - d).days)
+        except ValueError:
+            pass
+    return max(days) if days else 0
+
+
+def tick() -> list:
+    """DEMAND_READY + client contact on file -> fire the demand, exactly once.
+
+    The four confirms ARE the human authorisation for this irreversible step;
+    outbox dedup makes it crash-safe against double-send."""
+    out = []
+    with db.conn() as c:
+        ready = [r["id"] for r in c.execute(
+            "SELECT id FROM matter WHERE state=? AND client_email IS NOT NULL",
+            (db.M_READY,))]
+    for mid in ready:
+        m = db.matter_get(mid)
+        claims = db.claims_for_matter(mid, states=[db.C_CONF])
+        if len(claims) < m["threshold"]:
+            continue
+        seqs = sorted({r["caspian_seq"] for r in db.ledger_rows(mid)
+                       if r["kind"] in ("claim_submitted", "claim_matched")
+                       and r["caspian_seq"]})
+        text = fx.render_demand(
+            fx.client_view(m, claims, _oldest_days(claims), seqs), INTAKE_ADDRESS)
+        m = db.matter_update(mid, m["version"], db.M_SENT)
+        for cl in claims:
+            db.claim_update(cl["id"], cl["version"], db.C_REL)
+        db.ledger_append(mid, "demand_sent",
+                         {"count": len(claims),
+                          "total": sum(c["amount_int"] or 0 for c in claims),
+                          "admission_seqs": list(seqs)})
+        out.append(fx.Effect("email_cold", m["client_email"], text=text,
+                             matter_id=mid, dedup_key=f"demand:{mid}"))
+    return out
+
+
+def classify_offer(text):
+    import re as _re
+    t = (text or "").lower()
+    first = t.split()[0].upper() if t.split() else ""
+    if first == "STOP":
+        return "STOP", None
+    if "dispute" in t:
+        return "DISPUTE", None
+    mm = _re.search(r"(\d{1,3})\s*%", t)
+    if mm:
+        p = int(mm.group(1))
+        return ("FULL", 100) if p >= 100 else ("PARTIAL", p)
+    if "half" in t:
+        return "PARTIAL", 50
+    if any(w in t for w in ("in full", "settle all", "pay all", "all invoices",
+                            "all four", "full amount")):
+        return "FULL", 100
+    if any(w in t for w in ("refuse", "will not pay", "won't pay", "no payment")):
+        return "REFUSE", None
+    return "OTHER", None
+
+
+def _client_reply(ev):
+    mid = ev["matter_id"]
+    m = db.matter_get(mid)
+    if not m or m["state"] not in (db.M_SENT, db.M_NEG):
+        return []
+    if not m["client_conversation_id"] and ev.get("conversation_id"):
+        m = db.matter_update(mid, m["version"], None,
+                             client_conversation_id=ev["conversation_id"])
+    kind, pct = classify_offer(ev.get("text"))
+    db.ledger_append(mid, "client_reply", {"class": kind, "pct": pct},
+                     ev.get("seq"), ev.get("event_id"))
+    if m["state"] == db.M_SENT:
+        m = db.matter_update(mid, m["version"], db.M_NEG)
+
+    if kind == "STOP":
+        db.ledger_append(mid, "client_stop", {}, ev.get("seq"), ev.get("event_id"))
+        return [fx.Effect("email_reply", ev["conversation_id"],
+                          text="Understood. Name the single address you want this matter "
+                               "routed to, and all future correspondence goes there only.")]
+    if kind in ("DISPUTE", "REFUSE", "OTHER"):
+        return [fx.Effect("email_reply", ev["conversation_id"],
+                          text="Noted. To resolve, state a concrete offer — e.g. 'we will "
+                               "settle in full' or 'we offer 60%' — or name the specific "
+                               "invoice amount you dispute; that claim is then handled "
+                               "separately and excluded from the combined figure.")]
+
+    # FULL / PARTIAL -> sealed relay, one lane each
+    pips, total = _pips(mid), _total(mid)
+    out = []
+    for c in db.claims_for_matter(mid, states=[db.C_REL]):
+        out.append(fx.Effect("email_reply", c["claimant_conversation_id"],
+                             text=fx.render_offer_relay(
+                                 fx.claimant_view(m, c, pips, total), pct),
+                             matter_id=mid,
+                             dedup_key=f"relay:{mid}:{c['id']}:{pct}"))
+    db.ledger_append(mid, "offer_relayed", {"pct": pct, "lanes": len(out)},
+                     ev.get("seq"), ev.get("event_id"))
+    out.append(fx.Effect("email_reply", ev["conversation_id"],
+                         text=f"Relayed to all {len(out)} parties independently. "
+                              f"Each answers for themselves; none sees the others."))
+    return out
 
 
 # ---------------------------------------------------------------- handlers
@@ -71,6 +181,8 @@ def _open_matter(ev):
                            overdue_band=_overdue_band(ev.get("invoice_date", "")),
                            discord_channel_id=DISCORD_CHANNEL)
     m = db.matter_update(mid, 0, db.M_FILLING)
+    if ev.get("contact"):
+        m = db.matter_update(mid, m["version"], None, client_email=ev["contact"])
     cid = db.claim_create(ev["sender_address"], ev["client_name_raw"], key,
                           amt, ev.get("invoice_date", ""), ev.get("evidence", False),
                           desc_text=ev.get("text", ""), matter_id=mid,
@@ -237,6 +349,31 @@ def _claimant_word(ev):
         return [fx.Effect("email_reply", ev["conversation_id"],
                           text="Withdrawn. Your data stays sealed and is excluded."),
                 _tile_effect(db.matter_get(mid), pips)]
+    if word in ("ACCEPT", "REJECT") and c["state"] == db.C_REL:
+        db.claim_update(c["id"], c["version"],
+                        db.C_ACC if word == "ACCEPT" else db.C_REJ)
+        db.ledger_append(mid, "claimant_decision", {"claim": c["id"], "word": word},
+                         ev.get("seq"), ev.get("event_id"))
+        out = [fx.Effect("email_reply", ev["conversation_id"],
+                         text=("Accepted — your claim is settled on those terms."
+                               if word == "ACCEPT" else
+                               "Rejected — your claim stays open and expects full payment."))]
+        undecided = db.claims_for_matter(mid, states=[db.C_REL])
+        if not undecided and m["state"] == db.M_NEG:
+            acc = len(db.claims_for_matter(mid, states=[db.C_ACC]))
+            rej = len(db.claims_for_matter(mid, states=[db.C_REJ]))
+            final = (db.M_FULL if rej == 0 else db.M_PART if acc else db.M_STALL)
+            m = db.matter_update(mid, m["version"], final)
+            db.ledger_append(mid, "resolved", {"accepted": acc, "rejected": rej,
+                                               "state": final},
+                             ev.get("seq"), ev.get("event_id"))
+            closing = fx.render_closing(mid, acc, rej)
+            target = m["client_conversation_id"]
+            out.append(fx.Effect("email_reply" if target else "email_cold",
+                                 target or m["client_email"], text=closing,
+                                 matter_id=mid, dedup_key=f"closing:{mid}"))
+            out.append(_tile_effect(m, _pips(mid)))
+        return out
     return []
 
 

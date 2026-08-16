@@ -125,6 +125,8 @@ def poll_once():
                     out.append((eff.kind, res))
         db.cursor_set("events_seq", max(before, seq))
         before = max(before, seq)
+    for eff in machine.tick():
+        out.append((eff.kind, execute(eff)))
     return out
 
 
