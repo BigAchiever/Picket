@@ -1,5 +1,20 @@
+# local environment
 .venv/
 .env
+
+# runtime state (SQLite writes -wal/-shm siblings that a bare *.db misses)
 *.db
-__pycache__/
+*.db-wal
+*.db-shm
+
+# logs and process output
+*.log
 *.jsonl
+nohup.out
+
+# demo-only identities: five sandbox customer/agent/connection ids
+claimants.json
+
+__pycache__/
+*.pyc
+.DS_Store

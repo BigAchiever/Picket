@@ -9,7 +9,7 @@ never admit on its own.
 
 Every LLM call has a deterministic fallback so the pipeline never stalls.
 """
-import os, re, json
+import base64, json, os, re, urllib.request
 
 LEGAL_SUFFIXES = {"pvt", "private", "ltd", "limited", "llp", "inc", "co",
                   "company", "corp", "corporation", "technologies", "solutions"}
@@ -36,6 +36,108 @@ def _client():
 
 FAST = "Qwen/Qwen2.5-7B-Instruct"
 EMBED = "Qwen/Qwen3-Embedding-0.6B"
+VISION = "Qwen/Qwen3-VL-30B-A3B-Instruct"
+
+MAX_DOC = 8 * 1024 * 1024        # refuse to pull a whole disk over one claim
+_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/120 Safari/537.36")
+
+
+def fetch_document(url: str):
+    """(data_url, mime) for an image we could actually fetch, else None.
+    Every failure is a None: an unreachable document is not a bad document."""
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            mime = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not mime.startswith("image/"):
+                return None          # PDFs and HTML error pages are not evidence we can read
+            raw = r.read(MAX_DOC + 1)
+        if not raw or len(raw) > MAX_DOC:
+            return None
+        return f"data:{mime};base64,{base64.b64encode(raw).decode()}", mime
+    except Exception as e:
+        print(f"  [vision-fetch] {type(e).__name__}", flush=True)
+        return None
+
+
+def vision_read_invoice(url: str):
+    """Read an invoice image. Extraction ONLY — this function has no opinion
+    about whether the claim is good. Returns
+    {'vendor_name': str|None, 'total_int': int|None, 'amounts': [int],
+     'date': str|None, 'is_invoice': bool} or None if we could not read it.
+    None means 'unknown', never 'bad'."""
+    c = _client()
+    if c is None:
+        return None
+    got = fetch_document(url)
+    if not got:
+        return None
+    data_url, _ = got
+    try:
+        r = c.chat.completions.create(
+            model=VISION, max_tokens=300, temperature=0,
+            response_format={"type": "json_object"},
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text":
+                 "Read this document. Respond ONLY with JSON: "
+                 '{"is_invoice": true|false, "vendor_name": "<who is BILLED, i.e. '
+                 'the client/customer being asked to pay, not the sender>" or null, '
+                 '"total_int": <grand total as a plain integer, no symbols or commas> '
+                 'or null, "amounts": [every monetary figure as plain integers], '
+                 '"date": "YYYY-MM-DD" or null}. '
+                 "Use null for anything you cannot read with confidence. "
+                 "Never guess a number."},
+                {"type": "image_url", "image_url": {"url": data_url}}]}])
+        d = json.loads(r.choices[0].message.content or "{}")
+    except Exception as e:
+        print(f"  [llm-fallback] vision: {type(e).__name__}", flush=True)
+        return None
+
+    def _int(v):
+        try:
+            n = int(float(str(v).replace(",", "").strip()))
+            return n if 0 < n < 10 ** 12 else None
+        except Exception:
+            return None
+
+    amounts = [a for a in (_int(x) for x in (d.get("amounts") or [])) if a]
+    return {"is_invoice": bool(d.get("is_invoice")),
+            "vendor_name": (d.get("vendor_name") or None),
+            "total_int": _int(d.get("total_int")),
+            "amounts": amounts,
+            "date": (d.get("date") or None)}
+
+
+def invoice_contradicts(read: dict, claimed_amount: int, claimed_key: str):
+    """The veto. Returns a short reason ONLY when the document positively
+    disagrees with the claim. Anything uncertain returns None, because this
+    function can block a claim and must never be the reason a real one dies."""
+    if not read:
+        return None
+    if read.get("is_invoice") is False:
+        return "the attached document does not read as an invoice"
+
+    name = (read.get("vendor_name") or "").strip()
+    if name and claimed_key:
+        k = slug(name)
+        # only a confident, clearly-different name vetoes; a partial overlap
+        # ("Blueprint" vs "blueprint-media") is how real invoices are written
+        if k and k != claimed_key and k not in claimed_key and claimed_key not in k:
+            return (f"the invoice is billed to {name!r}, which does not match "
+                    f"the client named in the claim")
+
+    total = read.get("total_int")
+    seen = set(read.get("amounts") or [])
+    if claimed_amount and total:
+        if claimed_amount in seen:
+            return None                      # a line item matches; taxes differ, fine
+        if abs(total - claimed_amount) > max(100, total * 0.02):
+            return (f"the invoice totals {total:,}, but the claim states "
+                    f"{claimed_amount:,}")
+    return None
 
 
 def llm_map_to_key(raw: str, existing_keys: list) -> str | None:
@@ -58,7 +160,8 @@ def llm_map_to_key(raw: str, existing_keys: list) -> str | None:
                  f"Reference: {raw!r}\nExisting keys: {json.dumps(existing_keys)}"}])
         k = json.loads(r.choices[0].message.content or "{}").get("key")
         return k if k in existing_keys else None
-    except Exception:
+    except Exception as e:
+        print(f"  [llm-fallback] map_to_key: {type(e).__name__}", flush=True)
         return None
 
 
@@ -98,7 +201,8 @@ def llm_extract_claim(text: str) -> dict | None:
         if isinstance(q, str) and q.strip() and q.strip()[:80] in text:
             out["consent_line"] = q.strip()[:160]
         return out or None
-    except Exception:
+    except Exception as e:
+        print(f"  [llm-fallback] extract_claim: {type(e).__name__}", flush=True)
         return None
 
 
@@ -135,7 +239,8 @@ def llm_classify_offer(text: str):
         if k == "PARTIAL":
             return ("PARTIAL", pct) if pct else None
         return k, None
-    except Exception:
+    except Exception as e:
+        print(f"  [llm-fallback] classify_offer: {type(e).__name__}", flush=True)
         return None
 
 

@@ -88,5 +88,69 @@ for text, want in OFFERS:
     got = matcher.llm_classify_offer(text)
     row("classify", text[:40], bool(got) and got[0] == want, str(got))
 
+print("== E. vision: reading the invoice, and refusing to be fooled by it ==")
+import base64, json as _json
+FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+
+
+def _read_fixture(name):
+    path = os.path.join(FIX, name)
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        du = "base64," + base64.b64encode(f.read()).decode()
+    return _direct(du)
+
+
+def _direct(b64):
+    c = matcher._client()
+    r = c.chat.completions.create(
+        model=matcher.VISION, max_tokens=300, temperature=0,
+        response_format={"type": "json_object"},
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text":
+             'Read this document. Respond ONLY with JSON: {"is_invoice": true|false, '
+             '"vendor_name": "<who is BILLED, i.e. the client/customer being asked to '
+             'pay, not the sender>" or null, "total_int": <grand total as a plain '
+             'integer, no symbols or commas> or null, "amounts": [every monetary figure '
+             'as plain integers], "date": "YYYY-MM-DD" or null}. Use null for anything '
+             'you cannot read with confidence. Never guess a number.'},
+            {"type": "image_url", "image_url": {"url": "data:image/png;" + b64}}]}])
+    d = _json.loads(r.choices[0].message.content or "{}")
+    amts = []
+    for x in (d.get("amounts") or []):
+        try:
+            amts.append(int(float(str(x).replace(",", ""))))
+        except Exception:
+            pass
+    return {"is_invoice": bool(d.get("is_invoice")),
+            "vendor_name": d.get("vendor_name") or None,
+            "total_int": (int(d["total_int"]) if d.get("total_int") else None),
+            "amounts": amts, "date": d.get("date") or None}
+
+
+good = _read_fixture("invoice-matching.png")
+if good is None:
+    print("  SKIP  no fixtures on disk")
+else:
+    row("vision", "reads it as an invoice", good["is_invoice"] is True, str(good))
+    row("vision", "reads the total 120000", good["total_int"] == 120000,
+        str(good["total_int"]))
+    row("vision", "takes Billed To, not the sender",
+        "blueprint" in matcher.slug(good["vendor_name"] or ""),
+        str(good["vendor_name"]))
+    row("vision", "a matching invoice does NOT veto",
+        matcher.invoice_contradicts(good, 120000, "blueprint-media") is None)
+    row("vision", "the same invoice DOES veto an inflated claim",
+        matcher.invoice_contradicts(good, 500000, "blueprint-media") is not None)
+
+    bad = _read_fixture("invoice-mismatched.png")
+    row("vision", "an invoice billed elsewhere vetoes",
+        matcher.invoice_contradicts(bad, 120000, "blueprint-media") is not None,
+        str(bad))
+    row("vision", "and it vetoes by NAME, which is the whole point",
+        "billed to" in (matcher.invoice_contradicts(
+            bad, 120000, "blueprint-media") or ""))
+
 print(f"\n{'ALL PASS' if fails == 0 else f'{fails} FAIL(S)'}")
 sys.exit(0 if fails == 0 else 1)

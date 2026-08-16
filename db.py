@@ -19,7 +19,7 @@ MATTER_EDGES = {
     M_FILLING:    {M_THRESHOLD, M_CLOSED},          # <- no path to DEMAND_*
     M_THRESHOLD:  {M_CONFIRMING, M_FILLING, M_CLOSED},
     M_CONFIRMING: {M_READY, M_FILLING, M_CLOSED},
-    M_READY:      {M_SENT, M_CLOSED},
+    M_READY:      {M_SENT, M_FILLING, M_CLOSED},
     M_SENT:       {M_NEG, M_STALL, M_CLOSED},
     M_NEG:        {M_FULL, M_PART, M_STALL, M_CLOSED},
     M_STALL:      {M_NEG, M_CLOSED},
@@ -38,8 +38,8 @@ CLAIM_EDGES = {
     C_UHOLD: {C_MATCH, C_OUT},
     C_VHOLD: {C_MATCH, C_OUT},          # operator release only
     C_VER:   {C_CPEND, C_OUT},
-    C_CPEND: {C_CONF, C_OUT},
-    C_CONF:  {C_REL, C_DISP, C_OUT},
+    C_CPEND: {C_CONF, C_VER, C_OUT},
+    C_CONF:  {C_REL, C_VER, C_CPEND, C_DISP, C_OUT},
     C_REL:   {C_ACC, C_REJ, C_DISP},
     C_ACC: set(), C_REJ: set(), C_DISP: set(), C_OUT: set(),
 }
@@ -83,6 +83,7 @@ def init():
           client_name_raw TEXT,              -- sealed (as the claimant wrote it)
           canonical_key TEXT,
           amount_int INTEGER, invoice_date TEXT,
+          confirmed_total INTEGER,   -- the combined figure they confirmed against
           evidence_attached INTEGER DEFAULT 0,
           desc_text TEXT,
           state TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0,
@@ -108,6 +109,20 @@ def init():
           queued_at REAL, sent_at REAL, provider_message_id TEXT);
 
         CREATE TABLE IF NOT EXISTS cursor(k TEXT PRIMARY KEY, v TEXT);
+        """)
+        # additive migrations for databases created before a column existed
+        have = {r[1] for r in c.execute("PRAGMA table_info(claim)")}
+        if "confirmed_total" not in have:
+            c.execute("ALTER TABLE claim ADD COLUMN confirmed_total INTEGER")
+        c.executescript("""
+        -- A community is a Discord channel that has opted in to hosting tiles.
+        -- We key it by Caspian conversation_id because a Discord inbound event
+        -- carries no channel or guild id (FINDINGS #12) — the conversation is
+        -- the only handle we are ever given.
+        CREATE TABLE IF NOT EXISTS community(
+            code TEXT PRIMARY KEY,
+            conversation_id TEXT UNIQUE NOT NULL,
+            created_at REAL DEFAULT (strftime('%s','now')));
         """)
 
 
@@ -257,14 +272,24 @@ def claim_by_email(email, matter_id=None):
 
 
 def tap_record(matter_id, sender_address, seq, event_id):
-    """Idempotent: returns True if this is the FIRST tap by this sender."""
+    """Returns (is_first, seconds_since_last_tap). Stores a HASH of the
+    address — dedup works, no plaintext identity in local state. Repeat taps
+    refresh the timestamp so callers can suppress rapid double-clicks only."""
+    fp = hashlib.sha256((sender_address or "").lower().encode()).hexdigest()[:32]
+    now = time.time()
     try:
         with conn() as c:
             c.execute("INSERT INTO join_tap VALUES(?,?,?,?,?)",
-                      (matter_id, sender_address, seq, event_id, time.time()))
-        return True
+                      (matter_id, fp, seq, event_id, now))
+        return True, None
     except sqlite3.IntegrityError:
-        return False
+        with conn() as c:
+            r = c.execute("SELECT created_at FROM join_tap WHERE matter_id=?"
+                          " AND sender_address=?", (matter_id, fp)).fetchone()
+            age = now - (r["created_at"] if r else now)
+            c.execute("UPDATE join_tap SET created_at=? WHERE matter_id=?"
+                      " AND sender_address=?", (now, matter_id, fp))
+        return False, age
 
 
 def outbox_claim(matter_id, kind, dedup_key):
@@ -276,6 +301,41 @@ def outbox_claim(matter_id, kind, dedup_key):
         return True
     except sqlite3.IntegrityError:
         return False
+
+
+def outbox_release_unsent():
+    """Delete claimed-but-unsent outbox rows (crash leftovers) so the same
+    dedup key can be re-claimed and the effect actually re-fired."""
+    with conn() as c:
+        return c.execute("DELETE FROM outbox WHERE sent_at IS NULL").rowcount
+
+
+def community_register(conversation_id):
+    """Idempotent. Returns (code, is_new). The code is short enough to type into
+    an email and derived from the conversation, so re-registering is a no-op."""
+    with conn() as c:
+        r = c.execute("SELECT code FROM community WHERE conversation_id=?",
+                      (conversation_id,)).fetchone()
+        if r:
+            return r["code"], False
+        code = hashlib.sha256(conversation_id.encode()).hexdigest()[:6].upper()
+        c.execute("INSERT OR IGNORE INTO community(code, conversation_id) VALUES(?,?)",
+                  (code, conversation_id))
+    return code, True
+
+
+def community_by_code(code):
+    with conn() as c:
+        r = c.execute("SELECT conversation_id FROM community WHERE code=?",
+                      ((code or "").strip().upper(),)).fetchone()
+    return r["conversation_id"] if r else None
+
+
+def community_only():
+    """The single registered community, or None if there are zero or many."""
+    with conn() as c:
+        rows = c.execute("SELECT conversation_id FROM community LIMIT 2").fetchall()
+    return rows[0]["conversation_id"] if len(rows) == 1 else None
 
 
 def cursor_get(k, default="0"):

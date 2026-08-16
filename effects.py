@@ -76,56 +76,96 @@ def client_view(matter: dict, claims: list, oldest_days: int, seq_list=None) -> 
 
 # ---------------------------------------------------------------- renderers
 def _pips(filled, threshold):
-    return "".join("[X]" if i < filled else "[ ]" for i in range(threshold))
+    return "".join("🟩" if i < filled else "⬜" for i in range(threshold))
 
 
 def render_tile(v: MatterPublic) -> tuple[str, list]:
     meta = " · ".join(x for x in (v.sector, v.amount_band,
                                    f"{v.overdue_band} overdue" if v.overdue_band else "") if x)
-    text = (f"PICKET · matter #{v.matter_no}\n"
-            f"“{v.consent_line}”\n"
-            f"{meta}\n"
-            f"pips: {_pips(v.pips_filled, v.threshold)}"
-            + ("  — SETTLED" if v.state.startswith("RESOLVED")
-               else "  — THRESHOLD REACHED" if v.pips_filled >= v.threshold else ""))
+    if v.state.startswith("RESOLVED"):
+        status = f"{_pips(v.pips_filled, v.threshold)}  **SETTLED**"
+    elif v.pips_filled >= v.threshold:
+        status = f"{_pips(v.pips_filled, v.threshold)}  **THRESHOLD REACHED — demand armed**"
+    else:
+        status = f"{_pips(v.pips_filled, v.threshold)}  **{v.pips_filled}/{v.threshold} joined**"
+    cta = ("\n_Same client owing you too? Tap JOIN — the channel only ever "
+           "sees the count._" if v.pips_filled < v.threshold
+           and not v.state.startswith("RESOLVED") else "")
+    text = (f"**PICKET · matter #{v.matter_no}**\n"
+            f"> “{v.consent_line}”\n"
+            f"`{meta}`\n\n{status}{cta}")
     blocks = [{"type": "card", "title": f"PICKET · matter #{v.matter_no}",
-               "body": f"“{v.consent_line}”\n{meta}\npips: {_pips(v.pips_filled, v.threshold)}",
+               "body": "Tap JOIN for the private intake steps — identities stay sealed.",
                "buttons": [{"label": "JOIN", "value": f"join:{v.matter_no}"}]}]
     return text, blocks
 
 
-def render_join_instruction(v: MatterPublic, intake_address: str, tapper_display: str) -> str:
-    return (f"@{tapper_display} — to join matter #{v.matter_no}: email your invoice to "
-            f"{intake_address} with subject JOIN-{v.matter_no}. Include lines "
-            f"'client: <name as you know it>' and 'amount: <figure>' and attach the invoice. "
-            f"Your identity stays sealed — the channel only ever sees the pip count.")
+def render_join_instruction(v: MatterPublic, intake_address: str) -> str:
+    # Deliberately does NOT name who tapped: a Discord button tap is invisible
+    # to other members, and naming the tapper here would be the exact
+    # first-mover exposure this system exists to prevent.
+    return (f"✅ **Tap received — how to join matter #{v.matter_no}**\n"
+            f"Email your invoice to **{intake_address}** with subject **JOIN-{v.matter_no}**:\n"
+            f"```\nclient: <name as you know it>\namount: <figure>\n```\n"
+            f"Attach the invoice (or an `invoice-url:` line). Plain text or Hinglish both work.\n"
+            f"**What happens next:** when {v.threshold} independent claims match, ONE combined "
+            f"demand goes to the client — no names, ever.\n"
+            f"_Identities stay sealed — this channel only ever sees the pip count._")
+
+
+def render_community_registered(code: str, intake_address: str) -> str:
+    return (f"✅ **This channel is now a PICKET commons.**\n"
+            f"Its code is `{code}`.\n"
+            f"To open a matter here, email **{intake_address}** with subject "
+            f"**NEW** and include this line:\n"
+            f"```\ncommunity: {code}\n```\n"
+            f"The tile appears here. The client's name never does.")
+
+
+def render_community_already(code: str) -> str:
+    return f"This channel is already a PICKET commons. Its code is `{code}`."
 
 
 def render_public_refusal(v: MatterPublic) -> str:
-    return (f"Not sharing who it is — that is the point. "
-            f"Matter #{v.matter_no} stands at {v.pips_filled}/{v.threshold}.")
+    return (f"**Not sharing who it is — that is the point.** "
+            f"Matter #{v.matter_no} stands at {_pips(v.pips_filled, v.threshold)} "
+            f"**{v.pips_filled}/{v.threshold}**.")
 
 
 def render_claimant_receipt(v: ClaimantView) -> str:
-    return (f"PICKET matter #{v.matter_no}: your claim of ₹{v.own_amount:,} is in, sealed. "
-            f"Standing: {v.pips_filled}/{v.threshold}. You will only ever be shown your own claim.")
+    return (f"PICKET · matter #{v.matter_no} — your claim is in, sealed.\n\n"
+            f"  Your claim : ₹{v.own_amount:,}\n"
+            f"  Standing   : {v.pips_filled}/{v.threshold} claims matched\n\n"
+            f"You will only ever be shown your own claim — never anyone else's.")
 
 
-def render_confirm_request(v: ClaimantView) -> str:
-    return (f"PICKET matter #{v.matter_no}: threshold reached ({v.pips_filled}/{v.threshold}). "
-            f"Combined documented claims: ₹{v.total_amount:,}. "
-            f"Reply CONFIRM to authorise the demand including your ₹{v.own_amount:,}, "
-            f"or OUT to withdraw. Nothing is sent until every claimant confirms.")
+def render_confirm_request(v: ClaimantView, restated: bool = False,
+                           previous_total: int | None = None) -> str:
+    if restated and previous_total:
+        head = (f"PICKET · matter #{v.matter_no} — the combined figure has changed\n\n"
+                f"You confirmed against ₹{previous_total:,}. Someone has since "
+                f"withdrawn or joined, so that figure no longer holds and your "
+                f"earlier confirmation does not carry over.\n\n")
+    else:
+        head = (f"PICKET · matter #{v.matter_no} — THRESHOLD REACHED "
+                f"({v.pips_filled}/{v.threshold})\n\n")
+    return (head +
+            f"  Combined documented claims : ₹{v.total_amount:,}\n"
+            f"  Your claim                 : ₹{v.own_amount:,}\n\n"
+            f"Reply CONFIRM to authorise the demand including your claim.\n"
+            f"Reply OUT to withdraw — your data stays sealed either way.\n\n"
+            f"Nothing is sent to the client until every claimant confirms.")
 
 
 def render_offer_relay(v: ClaimantView, pct: int) -> str:
     offered = v.own_amount * pct // 100
     what = ("your full ₹{:,}".format(v.own_amount) if pct >= 100
             else "₹{:,} ({}% of your ₹{:,})".format(offered, pct, v.own_amount))
-    return (f"PICKET matter #{v.matter_no}: the client has made an offer. "
-            f"For your claim it means {what}. "
-            f"Reply ACCEPT or REJECT — your decision is yours alone; the other parties "
-            f"answer separately and never see yours.")
+    return (f"PICKET · matter #{v.matter_no} — the client has made an offer.\n\n"
+            f"  For your claim it means : {what}\n\n"
+            f"Reply ACCEPT or REJECT.\n"
+            f"Your decision is yours alone — the other parties answer separately "
+            f"and never see yours.")
 
 
 def render_closing(matter_no: int, accepted: int, rejected: int) -> str:
@@ -139,18 +179,54 @@ def render_closing(matter_no: int, accepted: int, rejected: int) -> str:
     return "\n".join(lines)
 
 
+def render_receipt(v: ClaimantView, decision: str, root_hash: str,
+                   chain_len: int, seq_list: list) -> str:
+    outcome = ("settled on the accepted terms" if decision == "ACCEPT"
+               else "remains open and documented")
+    return (f"PICKET RECEIPT · matter #{v.matter_no}\n"
+            f"Your claim of ₹{v.own_amount:,} {outcome}.\n\n"
+            f"This receipt is anchored to an append-only ledger of {chain_len} events, "
+            f"root hash {root_hash[:16]}…, ordered by the Caspian gateway's own "
+            f"sequence numbers ({', '.join(map(str, seq_list))}).\n"
+            f"Any party with gateway access can re-verify the chain (verify.py). "
+            f"It proves your claim's place in the matter without naming anyone else — "
+            f"including you, to them.")
+
+
+def render_integrity_pack(v: ClientAggregate, root_hash: str, chain_len: int,
+                          kinds: list) -> str:
+    return (f"PICKET INTEGRITY PACK · matter #{v.matter_no}\n\n"
+            f"You asked to verify. Here is the audit surface of this matter:\n"
+            f"- {v.count} independent claims totalling ₹{v.total_amount:,}, "
+            f"oldest {v.oldest_days} days\n"
+            f"- registered at gateway seq {', '.join(map(str, v.seq_list))} — "
+            f"all prior to any contact with you\n"
+            f"- {chain_len} hash-chained events, root {root_hash[:16]}…\n"
+            f"- event kinds, in order: {' → '.join(kinds)}\n\n"
+            f"The chain is ordered by the Caspian gateway's sequence counter, which "
+            f"neither we nor the claimants control; any auditor with gateway access "
+            f"can re-derive it. No identities are disclosed by design — the proof is "
+            f"that the coalition is real, not who it is.")
+
+
 def render_demand(v: ClientAggregate, reply_address: str) -> str:
-    seq_line = (f"These claims were registered independently at gateway sequence numbers "
-                f"{', '.join(map(str, v.seq_list))}, prior to any contact with you.\n"
+    seq_line = (f"  Registered independently at gateway sequence numbers "
+                f"{', '.join(map(str, v.seq_list))},\n  prior to any contact with you.\n"
                 if v.seq_list else "")
-    return (f"To whom it may concern,\n\n"
-            f"I am PICKET, an automated agent authorised to represent {v.count} parties who "
-            f"hold unpaid invoices against your organisation totalling ₹{v.total_amount:,}, "
-            f"the oldest {v.oldest_days} days past due. Each claim is supported by an invoice "
-            f"document. The parties have not been introduced to one another; I am authorised "
-            f"to settle each claim independently.\n\n{seq_line}"
-            f"Reply to this address to resolve any or all of the claims. "
-            f"If you dispute a specific invoice, say which, and that claim will be handled "
-            f"separately and excluded from the combined figure.\n\n"
-            f"Reply STOP to route all future correspondence regarding this matter to a "
-            f"single address of your choosing.\n\n— PICKET (matter #{v.matter_no})")
+    return (f"PICKET — COLLECTIVE CLAIM NOTICE · matter #{v.matter_no}\n\n"
+            f"To whom it may concern,\n\n"
+            f"I am PICKET, an automated agent authorised to represent {v.count} parties "
+            f"who hold unpaid invoices against your organisation.\n\n"
+            f"  Combined amount   : ₹{v.total_amount:,}\n"
+            f"  Documented claims : {v.count} (each supported by an invoice document)\n"
+            f"  Oldest invoice    : {v.oldest_days} days past due\n{seq_line}\n"
+            f"The parties have not been introduced to one another; I am authorised to "
+            f"settle each claim independently.\n\n"
+            f"Reply to this address with any of:\n\n"
+            f"  an offer  — e.g. \"we will settle in full\" or \"we offer 60%\"\n"
+            f"  DISPUTE   — tell us which invoice you contest and what is wrong with\n"
+            f"              it; it goes to that party directly, and no one else\n"
+            f"  VERIFY    — receive a cryptographic integrity pack proving these claims\n"
+            f"              were registered before this email existed\n"
+            f"  STOP      — route all future correspondence to a single address you name\n\n"
+            f"— PICKET (matter #{v.matter_no})")
