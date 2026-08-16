@@ -5,7 +5,7 @@ never from the channel. The only channel-aware code in PICKET is connect()
 and the renderers in effects.py.
 """
 import re
-import db
+import db, matcher
 
 JOIN_RE = re.compile(r"\bJOIN[-\s]?(\d+)\b", re.I)
 NEW_RE = re.compile(r"^\s*NEW\b", re.I)
@@ -73,17 +73,20 @@ def normalize(ev: dict) -> dict | None:
             # 2) intake?
             jm = JOIN_RE.search(blob)
             if jm:
-                return {"kind": "intake", "matter_id": int(jm.group(1)),
+                ev = {"kind": "intake", "matter_id": int(jm.group(1)),
                         "client_name_raw": (CLIENT_LINE.search(text) or [None, ""])[1].strip()
                         if CLIENT_LINE.search(text) else "",
                         "amount_int": _amount(text),
                         "invoice_date": (INVOICE_LINE.search(text).group(1).strip()
                                          if INVOICE_LINE.search(text) else ""),
                         **base}
+                if not ev["client_name_raw"] or not ev["amount_int"]:
+                    ev = {**ev, **(matcher.llm_extract_claim(text) or {})}
+                return ev
             if NEW_RE.search(subject) or NEW_RE.search(text):
                 cl = CLIENT_LINE.search(text)
                 cons = CONSENT_LINE.search(text)
-                return {"kind": "open_matter",
+                ev = {"kind": "open_matter",
                         "client_name_raw": cl.group(1).strip() if cl else "",
                         "amount_int": _amount(text),
                         "invoice_date": (INVOICE_LINE.search(text).group(1).strip()
@@ -94,6 +97,11 @@ def normalize(ev: dict) -> dict | None:
                         "contact": (CONTACT_LINE.search(text).group(1).strip()
                                     if CONTACT_LINE.search(text) else ""),
                         **base}
+                if not ev["client_name_raw"] or not ev["amount_int"] or not ev["consent_line"]:
+                    fill = matcher.llm_extract_claim(text) or {}
+                    ev = {**ev, **{k: v for k, v in fill.items()
+                                   if not ev.get(k)}}
+                return ev
             if claim:
                 return {"kind": "claimant_chat", "claim_id": claim["id"], **base}
             return {"kind": "unknown_email", **base}

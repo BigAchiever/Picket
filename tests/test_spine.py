@@ -6,6 +6,7 @@ No network. No Featherless key needed (deterministic paths only).
 import os, sys, json
 
 os.environ["PICKET_DB"] = "test_spine.db"
+os.environ.pop("FEATHERLESS_API_KEY", None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if os.path.exists("test_spine.db"):
     os.remove("test_spine.db")

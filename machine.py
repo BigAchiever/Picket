@@ -131,7 +131,8 @@ def _client_reply(ev):
     if not m["client_conversation_id"] and ev.get("conversation_id"):
         m = db.matter_update(mid, m["version"], None,
                              client_conversation_id=ev["conversation_id"])
-    kind, pct = classify_offer(ev.get("text"))
+    kind, pct = (matcher.llm_classify_offer(ev.get("text"))
+                 or classify_offer(ev.get("text")))
     db.ledger_append(mid, "client_reply", {"class": kind, "pct": pct},
                      ev.get("seq"), ev.get("event_id"))
     if m["state"] == db.M_SENT:

@@ -16,7 +16,7 @@ for _l in Path(".env").read_text().splitlines() if Path(".env").exists() else []
         if v.strip():
             os.environ.setdefault(k.strip(), v.strip())
 
-import db, router, machine
+import db, router, machine, matcher
 
 BASE = os.environ.get("CASPIAN_BASE_URL", "https://api.trycaspianai.com")
 KEY = os.environ["CASPIAN_API_KEY"]
@@ -135,6 +135,7 @@ def run(poll_interval=3.0):
     connect()
     print(f"PICKET live · email={CONN['email_address']} · discord conn={CONN['discord']}",
           flush=True)
+    print("  " + matcher.warmup(), flush=True)
     while True:
         try:
             for kind, res in poll_once():
